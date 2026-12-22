@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OWMS - Express Returns - Datamatrix Shortcuts
 // @namespace    http://tampermonkey.net/
-// @version      1.0.1
+// @version      1.0.4
 // @description  Handle barcode commands, block input in scan fields, blur, focus, scroll, and trigger actions (*update, *print, *validate, etc.)
 // @author       Dani Noman
 // @match        *://*/*
@@ -25,6 +25,7 @@
     let buffer = '';
     let lastKeyTime = Date.now();
     let resetTimeout;
+    let lastCommandTime = 0;
 
     function isCommandMatchInProgress(buf) {
         const lowerBuffer = buf.toLowerCase();
@@ -33,6 +34,13 @@
 
     document.addEventListener('keydown', function (e) {
         const currentTime = Date.now();
+
+        // Ignore the Enter a scanner may send straight after a command
+        if (e.key === 'Enter' && currentTime - lastCommandTime < 300) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
         const activeEl = document.activeElement;
         const isScanField = activeEl && activeEl.id === SCAN_INPUT_ID;
         const isUIDField = activeEl && activeEl.id === 'input_uid';
@@ -52,6 +60,7 @@
 
             const lowerBuffer = buffer.toLowerCase();
             if (COMMANDS[lowerBuffer]) {
+                lastCommandTime = currentTime;
                 buffer = '';
                 if (isScanField || isUIDField) {
                     activeEl.blur();
@@ -96,34 +105,67 @@
             console.log('Blurred input_uid on *validate');
         }
 
-        const moreElement = document.querySelector('p.flex.flex-1.items-center.justify-center');
-        if (moreElement) {
-            makeFocusable(moreElement);
-            moreElement.focus();
-            moreElement.style.outline = '0px solid blue';
+        const isVisible = el => el.getClientRects().length > 0;
+        const findSkuInput = () => [...document.querySelectorAll('input[id^="validate_supplier_sku_input_"]')]
+            .find(el => isVisible(el) && !el.disabled);
 
-            setTimeout(() => {
-                const skuInput = document.querySelector('input[id^="validate_supplier_sku_input_"]');
-                if (skuInput) {
-                    const rect = skuInput.getBoundingClientRect();
-                    const fixedFooter = document.querySelector('div.fixed.bottom-\\[50px\\]');
-                    let offset = 10;
-
-                    if (fixedFooter) {
-                        offset += fixedFooter.offsetHeight;
-                    }
-
-                    offset += 600; // Extra padding for visibility of top content
-
-                    const absoluteTop = rect.top + window.pageYOffset - offset;
-                    window.scrollTo(0, absoluteTop);
-
-                    makeFocusable(skuInput);
-                    skuInput.focus();
-                    skuInput.style.outline = '0px solid red';
-                }
-            }, 150);
+        // Already open: just highlight it (clicking "More" again could close it)
+        const openInput = findSkuInput();
+        if (openInput) {
+            highlightSkuInput(openInput);
+            return;
         }
+
+        const buttons = [...document.querySelectorAll('img[alt="Validate Supplier SKU"]')]
+            .map(img => img.closest('button'))
+            .filter(button => button && isVisible(button));
+        console.log(`*validate: found ${buttons.length} "More" button(s)`);
+
+        // Try a normal click first, then a mouse press, on each button
+        const attempts = buttons.flatMap(button => [
+            { name: 'click', run: () => button.click() },
+            { name: 'mouse press', run: () => pressMouse(button) }
+        ]);
+
+        (function tryOpen(index) {
+            if (index >= attempts.length) {
+                console.warn('*validate: SKU box did not open');
+                showToast('Validate: EAN box not found', 3000);
+                return;
+            }
+
+            console.log(`*validate: trying ${attempts[index].name}`);
+            attempts[index].run();
+            const started = Date.now();
+
+            (function waitForInput() {
+                const skuInput = findSkuInput();
+                if (skuInput) {
+                    highlightSkuInput(skuInput);
+                } else if (Date.now() - started < 1500) {
+                    setTimeout(waitForInput, 100);
+                } else {
+                    tryOpen(index + 1);
+                }
+            })();
+        })(0);
+    }
+
+    function pressMouse(el) {
+        const options = { bubbles: true, cancelable: true, button: 0 };
+        el.dispatchEvent(new PointerEvent('pointerdown', { ...options, pointerType: 'mouse', isPrimary: true }));
+        el.dispatchEvent(new MouseEvent('mousedown', options));
+        el.dispatchEvent(new PointerEvent('pointerup', { ...options, pointerType: 'mouse', isPrimary: true }));
+        el.dispatchEvent(new MouseEvent('mouseup', options));
+    }
+
+    function highlightSkuInput(input) {
+        input.scrollIntoView({ block: 'center' });
+        input.focus({ preventScroll: true });
+        input.select();
+        input.style.outline = '3px solid red';
+        input.addEventListener('blur', () => input.style.outline = '', { once: true });
+        console.log('*validate: focused', input.id);
     }
 
     function handleLocationCommand() {
@@ -179,7 +221,7 @@
 
     // === Utilities ===
 
-    function showToast(message) {
+    function showToast(message, duration = 0) {
         const toast = document.createElement('div');
         toast.textContent = message;
         Object.assign(toast.style, {
@@ -195,7 +237,7 @@
             fontSize: '14px'
         });
         document.body.appendChild(toast);
-        setTimeout(() => toast.remove(), 0); // Instant for live, increase for debug
+        setTimeout(() => toast.remove(), duration); // 0 = instant
     }
 
     function findCloseButton() {
@@ -278,11 +320,18 @@
         }
     }, true);
 
-    window.addEventListener('load', () => {
+    function init() {
         scanAndAttachListeners();
         observeForInputUID();
         const observer = new MutationObserver(scanAndAttachListeners);
         observer.observe(document.body, { childList: true, subtree: true });
-    });
+    }
+
+    // The page may have finished loading before this script runs
+    if (document.readyState === 'complete') {
+        init();
+    } else {
+        window.addEventListener('load', init);
+    }
 
 })();
